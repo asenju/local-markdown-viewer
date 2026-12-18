@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "Local Markdown Viewer",
+  "version": "0.4.2",
+  "description": "Renders local Markdown files with navigation, note syntax, math, and reading tools.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "clipboardWrite",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "file:///*"
+      ],
+      "js": [
+        "markdown-core.js",
+        "viewer-utils.js",
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "fonts/inter-var-latin.woff2",
+        "fonts/playfair-var-latin.woff2"
+      ],
+      "matches": [
+        "file:///*"
+      ]
+    }
+  ]
+}
