@@ -1,12 +1,17 @@
 # Local Markdown Viewer
 
+[![Tests](https://github.com/asenju/local-markdown-viewer/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/asenju/local-markdown-viewer/actions/workflows/tests.yml)
+
 Open a Markdown file in Chrome to read it as a formatted page. Keep the file open in your editor, save a change, and the preview updates while you read. You can jump between headings, search the text, or switch back to the Markdown source.
 
-![Local Markdown Viewer displaying a sample document in Chrome](docs/preview.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/preview.png">
+  <img src="docs/demo.gif" alt="Local Markdown Viewer switches between the Markdown source and a formatted observing plan, then opens a field tip.">
+</picture>
 
 ## Install in Chrome
 
-1. Clone this repository or download the ZIP and extract it. There’s no build step.
+1. [Download Local Markdown Viewer for Chrome](https://github.com/asenju/local-markdown-viewer/releases/latest/download/local-markdown-viewer.zip) and extract the ZIP, or clone this repository. There’s no build step.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and choose the folder containing `manifest.json`.
 4. On the Local Markdown Viewer card, open **Details** and enable **Allow access to file URLs**.
