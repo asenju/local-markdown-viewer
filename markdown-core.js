@@ -680,54 +680,51 @@
   }
 
   function renderInline(text, state) {
-    const codeSpans = [];
-    const mathSpans = [];
-    let html = text.replace(/`([^`]+)`/g, (_, code) => {
-      const token = `\u0000CODE${codeSpans.length}\u0000`;
-      codeSpans.push(`<code>${escapeHtml(code)}</code>`);
-      return token;
-    });
+    // Each finished piece of HTML is set aside behind a \u0000 placeholder and
+    // put back at the end, so no later pattern can match inside a tag.
+    const pieces = [];
+    const setAside = (markup, plainText = "") => `\u0000${pieces.push({ markup, plainText }) - 1}\u0000`;
+    const putBack = (value, pick) => value.replace(/\u0000(\d+)\u0000/g, (_, index) => pick(pieces[index]));
 
+    let html = text.replace(/\u0000/g, "\uFFFD");
+    html = html.replace(/`([^`]+)`/g, (_, code) => setAside(`<code>${escapeHtml(code)}</code>`, code));
     html = html.replace(/\\\((.+?)\\\)/g, (_, expression) => {
-      const token = `\u0000MATH${mathSpans.length}\u0000`;
-      mathSpans.push(renderMath(expression, false));
-      return token;
+      const source = putBack(expression, (piece) => piece.plainText);
+      return setAside(renderMath(source, false), source);
     });
 
     html = escapeHtml(html);
-    html = html.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, src) => {
+    html = html.replace(/!\[([^\]]*)\]\(([^)\s\u0000]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (match, alt, src) => {
       const safeSrc = safeUrl(src, state.baseUrl);
-      return safeSrc ? `<img src="${safeSrc}" alt="${alt}">` : _;
+      const altText = putBack(alt, (piece) => escapeHtml(piece.plainText));
+      return safeSrc ? setAside(`<img src="${safeSrc}" alt="${altText}">`) : match;
     });
-    html = html.replace(/\[([^\]]+)\]\((?:&lt;([^\n]*?)&gt;|([^)\s]+))(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, bracketHref, href) => {
+    html = html.replace(/\[([^\]]+)\]\((?:&lt;([^\n\u0000]*?)&gt;|([^)\s\u0000]+))(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, bracketHref, href) => {
       const safeHref = safeUrl(bracketHref ?? href, state.baseUrl, true);
-      return safeHref ? `<a href="${safeHref}">${label}</a>` : label;
+      return safeHref ? `${setAside(`<a href="${safeHref}">`)}${label}${setAside("</a>")}` : label;
     });
-    html = html.replace(/(^|[\s(])((?:https?:\/\/|file:\/\/)[^\s<)]+)/g, (_, prefix, rawUrl) => {
+    html = html.replace(/(^|[\s(])((?:https?:\/\/|file:\/\/)[^\s<)\u0000]+)/g, (_, prefix, rawUrl) => {
       const [url, trailing] = splitTrailingPunctuation(rawUrl);
       const safeHref = safeUrl(url, state.baseUrl);
-      return safeHref ? `${prefix}<a href="${safeHref}">${url}</a>${trailing}` : `${prefix}${rawUrl}`;
+      return safeHref ? `${prefix}${setAside(`<a href="${safeHref}">${url}</a>`)}${trailing}` : `${prefix}${rawUrl}`;
     });
     html = html.replace(/\[\^([^\]]+)\]/g, (match, label) => {
-      return renderFootnoteReference(label, state) || match;
+      const reference = renderFootnoteReference(label, state);
+      return reference ? setAside(reference) : match;
     });
     html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+    // Underscores inside a word, as in snake_case_name, are not emphasis.
+    html = html.replace(/(^|[^\p{L}\p{N}_])__([^_]+)__(?![\p{L}\p{N}_])/gu, "$1<strong>$2</strong>");
     html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
     html = html.replace(/(^|[^*])\*([^*\s][^*]*?)\*/g, "$1<em>$2</em>");
-    html = html.replace(/(^|[^_])_([^_\s][^_]*?)_/g, "$1<em>$2</em>");
+    html = html.replace(/(^|[^\p{L}\p{N}_])_([^_\s][^_]*?)_(?![\p{L}\p{N}_])/gu, "$1<em>$2</em>");
 
-    codeSpans.forEach((code, codeIndex) => {
-      html = html.replace(new RegExp(`\\u0000CODE${codeIndex}\\u0000`, "g"), code);
-    });
-    mathSpans.forEach((math, mathIndex) => {
-      html = html.replace(new RegExp(`\\u0000MATH${mathIndex}\\u0000`, "g"), math);
-    });
-    return html;
+    return putBack(html, (piece) => piece.markup);
   }
 
   // Sentence punctuation after a bare URL stays outside the link, so
-  // "https://example.com." links to example.com. Escaped entities such as
+  // "https://example.com." links to example.com. Closing emphasis marks such as
+  // ** stay outside too. Escaped entities such as
   // &amp; keep their semicolon, and closing brackets are stripped only when
   // the URL has no matching opener.
   function splitTrailingPunctuation(url) {
@@ -738,7 +735,7 @@
       if (ch === ";" && /&(?:[a-z]+|#\d+);$/i.test(head)) {
         break;
       }
-      if (".,;:!?".includes(ch)) {
+      if (".,;:!?*_~".includes(ch)) {
         end -= 1;
         continue;
       }

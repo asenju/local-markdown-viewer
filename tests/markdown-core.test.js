@@ -251,3 +251,71 @@ test("strips an unbalanced closing bracket but keeps balanced ones and entities"
   const entity = renderMarkdown("Query https://example.com/?a=1&b=2;");
   assert.match(entity, />https:\/\/example\.com\/\?a=1&amp;b=2<\/a>;/);
 });
+
+// Removes every complete tag. A "<" left behind means generated HTML landed
+// inside another tag's attribute.
+function attributeNames(html) {
+  const names = new Set();
+  const rest = html.replace(/<\/?[a-z][a-z0-9]*((?:\s+[a-z-]+(?:="[^"<>]*")?)*)\s*>/gi, (_, attributes) => {
+    for (const [, name] of attributes.matchAll(/([a-z-]+)(?:="[^"]*")?/gi)) names.add(name);
+    return "";
+  });
+  assert.doesNotMatch(rest, /[<>]/, html);
+  return names;
+}
+
+test("keeps a URL in image alt text as plain text", () => {
+  const html = renderMarkdown("![see https://example.com/ data-probe=1 x](a.png)");
+  assert.equal(html, '<p><img src="file:///a.png" alt="see https://example.com/ data-probe=1 x"></p>');
+});
+
+test("keeps code and math in image alt text as plain text", () => {
+  const html = renderMarkdown(String.raw`![a ${"`\"b\"`"} \(x\) c](a.png)`);
+  assert.equal(html, '<p><img src="file:///a.png" alt="a &quot;b&quot; x c"></p>');
+});
+
+test("does not expand a footnote marker inside a link address", () => {
+  const html = renderMarkdown("[x](https://example.com/#[^n])\n\n[^n]: note");
+  assert.match(html, /<a href="https:\/\/example\.com\/#\[\^n\]">x<\/a>/);
+  attributeNames(html);
+});
+
+test("shows dollar patterns in code and math literally", () => {
+  assert.equal(renderMarkdown("a `$'` b `$&` c `$1`"), "<p>a <code>$&#39;</code> b <code>$&amp;</code> c <code>$1</code></p>");
+  const math = renderMarkdown("[a](https://example.com/) \\(x $' y\\) and \\(x $` y\\)");
+  assert.match(math, /aria-label="x \$&#39; y"/);
+  assert.match(math, /aria-label="x \$` y"/);
+  attributeNames(math);
+});
+
+test("ignores placeholder characters typed into the document", () => {
+  const html = renderMarkdown("`real` \u00000\u0000 \u0000CODE0\u0000");
+  assert.equal(html, "<p><code>real</code> \uFFFD0\uFFFD \uFFFDCODE0\uFFFD</p>");
+});
+
+test("never nests generated HTML inside an attribute", () => {
+  const parts = [
+    "![", "[", "](a_b_c.png)", "](<a b.md>)", "](https://example.com/_a_*b*#[^n])", "[^n]",
+    " https://example.com/ data-probe=1 ", "`$'`", "`\"$`\"`", String.raw`\(x "$'\)`, String.raw`\(`, String.raw`\)`,
+    "**", "_", "~~", "`", '"', "<b data-probe=1>"
+  ];
+  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+    const html = renderMarkdown(`x ${a}${b}${c}${d}\n\n[^n]: note`);
+    assert.equal(attributeNames(html).has("data-probe"), false, html);
+    assert.equal(html.includes("\u0000"), false, html);
+  }
+});
+
+test("keeps underscores in links, images, bare URLs, and names", () => {
+  assert.equal(renderMarkdown("[my_cool_file.md](docs/my_cool_file.md)"), '<p><a href="file:///docs/my_cool_file.md">my_cool_file.md</a></p>');
+  assert.equal(renderMarkdown("![shot](my_cool_image.png)"), '<p><img src="file:///my_cool_image.png" alt="shot"></p>');
+  assert.equal(renderMarkdown("https://example.com/my_cool_file"), '<p><a href="https://example.com/my_cool_file">https://example.com/my_cool_file</a></p>');
+  assert.equal(renderMarkdown("snake_case_name and my__other__name"), "<p>snake_case_name and my__other__name</p>");
+});
+
+test("still applies emphasis around words, links, and bare URLs", () => {
+  assert.equal(renderMarkdown("_one_ (_two_) __three__ **_four_** __init__.py"), "<p><em>one</em> (<em>two</em>) <strong>three</strong> <strong><em>four</em></strong> <strong>init</strong>.py</p>");
+  assert.equal(renderMarkdown("_[a **b**](c.md)_"), '<p><em><a href="file:///c.md">a <strong>b</strong></a></em></p>');
+  assert.equal(renderMarkdown("**See https://example.com/a**"), '<p><strong>See <a href="https://example.com/a">https://example.com/a</a></strong></p>');
+  assert.equal(renderMarkdown("[![alt](a.png)](https://example.com)"), '<p><a href="https://example.com/"><img src="file:///a.png" alt="alt"></a></p>');
+});
