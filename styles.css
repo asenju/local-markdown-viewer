@@ -381,6 +381,14 @@ html[data-markdown-viewer] ::selection {
   margin-top: 0.35em;
 }
 
+.mv-document li > :is(ul, ol) {
+  margin-top: 0.35em;
+}
+
+.mv-document li > :is(ul, ol):last-child {
+  margin-bottom: 0;
+}
+
 .mv-document li::marker {
   color: var(--mv-muted);
   font-variant-numeric: tabular-nums;
@@ -403,6 +411,18 @@ html[data-markdown-viewer] ::selection {
 
 .mv-document blockquote > :last-child {
   margin-bottom: 0;
+}
+
+.mv-document details {
+  margin-bottom: 1em;
+}
+
+.mv-document summary {
+  cursor: pointer;
+}
+
+.mv-document details[open] > summary {
+  margin-bottom: 0.5em;
 }
 
 .mv-document :lang(ja) {
@@ -603,7 +623,8 @@ button.mv-callout-title:focus-visible,
   background: color-mix(in srgb, #b4540f 7%, var(--mv-bg));
 }
 
-.mv-document code {
+.mv-document code,
+.mv-document kbd {
   padding: 0.1em 0.3em;
   border-radius: 0;
   background: var(--mv-code-bg);

@@ -22,6 +22,7 @@
         "file:///*"
       ],
       "js": [
+        "vendor/markdown-it.min.js",
         "markdown-core.js",
         "viewer-utils.js",
         "content.js"

@@ -35,7 +35,7 @@ Press Alt+Down or Alt+Up to move between headings. On a Mac, use Option in place
 
 ## Markdown features
 
-The viewer renders tables, footnotes, and fenced code blocks with line numbers and syntax highlighting. It displays simple YAML frontmatter as a properties panel and uses Chrome’s MathML support for LaTeX-style expressions such as `\(x^2 + y^2\)`.
+The viewer renders nested lists, tables, reference links, footnotes, and fenced code blocks with line numbers and syntax highlighting. It displays simple YAML frontmatter as a properties panel and uses Chrome’s MathML support for LaTeX-style expressions such as `\(x^2 + y^2\)`.
 
 For an expandable callout, start a blockquote with `[!note]+`. Replace `+` with `-` to start with the body collapsed.
 
@@ -44,13 +44,15 @@ For an expandable callout, start a blockquote with `[!note]+`. Replace `+` with 
 > Bring a map and a spare battery.
 ```
 
+A few HTML tags that READMEs often use also work: `<img>`, `<picture>`, `<br>`, `<details>`, `<summary>`, `<kbd>`, `<sub>`, and `<sup>`. Comments are hidden. `<p>` and `<div>` wrappers are dropped, along with their alignment. Any other tag appears as text.
+
 ## Privacy and permissions
 
 - **File access.** Chrome grants the extension access to local file URLs. The viewer checks the file extension before rendering. For auto-refresh, the background worker checks that the requested Markdown file matches the open tab.
 - **Images and links.** The viewer renders Markdown locally. Relative image paths resolve from the document’s folder. If a document embeds a remote image, Chrome may contact the image host automatically. Following a web link opens the destination.
 - **Storage and clipboard.** Reader preferences stay on your device. The viewer uses clipboard access when you copy text or a heading link.
 - **Local paths.** A heading link includes the full file path. The path also appears in the header of a document without a top-level heading and when you hover over the filename. Check for usernames and folder names before sharing links or screenshots.
-- **Collapsed text.** A collapsed callout, including `[!private]-`, still appears in the source and in a full copy. Navigating to a search match can open it.
+- **Collapsed text.** A collapsed callout, including `[!private]-`, or a closed `<details>` section still appears in the source and in a full copy. Navigating to a search match can open it.
 
 ## Development
 
@@ -64,4 +66,4 @@ After changing the extension, click **Reload** on its card at `chrome://extensio
 
 ## License
 
-The code uses the [MIT License](LICENSE). The bundled Inter and Playfair Display fonts use the [SIL Open Font License](fonts/OFL.txt).
+The code uses the [MIT License](LICENSE). The bundled markdown-it parser and the packages inside it use the [MIT and BSD licenses](vendor/markdown-it.LICENSE.txt). The bundled Inter and Playfair Display fonts use the [SIL Open Font License](fonts/OFL.txt).

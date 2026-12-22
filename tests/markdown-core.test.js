@@ -319,3 +319,150 @@ test("still applies emphasis around words, links, and bare URLs", () => {
   assert.equal(renderMarkdown("**See https://example.com/a**"), '<p><strong>See <a href="https://example.com/a">https://example.com/a</a></strong></p>');
   assert.equal(renderMarkdown("[![alt](a.png)](https://example.com)"), '<p><a href="https://example.com/"><img src="file:///a.png" alt="alt"></a></p>');
 });
+
+const compact = (markdown, options) => renderMarkdown(markdown, options).replace(/>\s+</g, "><");
+
+test("nests lists and keeps wrapped lines in their item", () => {
+  assert.equal(compact("- a\n    - b\n        - c\n- d\n  wrapped\n- e"),
+    "<ul><li>a\n<ul><li>b\n<ul><li>c</li></ul></li></ul></li><li>d wrapped</li><li>e</li></ul>");
+  assert.match(compact("- a\n  - [x] b"), /<li>a\n<ul><li><input type="checkbox" disabled checked> b<\/li><\/ul><\/li>/);
+});
+
+test("keeps a code block inside its numbered step and continues the numbers", () => {
+  const html = compact("1. one\n\n   ```js\n   x\n   ```\n2. two\n\nText\n\n3. three");
+  assert.match(html, /^<ol><li><p>one<\/p><div class="mv-code-block" data-code-language="javascript">.*?<\/div><\/li><li><p>two<\/p><\/li><\/ol>/s);
+  assert.match(html, /<ol start="3"><li>three<\/li><\/ol>$/);
+});
+
+test("uses the first word after a fence as the language", () => {
+  const html = renderMarkdown('```js title="app.js" {1,3}\nconst a = 1;\n```\n\n# After');
+  assert.match(html, /data-code-language="javascript"/);
+  assert.doesNotMatch(html, /title=/);
+  assert.match(html, /<h1 id="after">After<\/h1>$/);
+});
+
+test("resolves reference links and images and hides their definitions", () => {
+  assert.equal(renderMarkdown('[text][ref], [ref] and ![alt][ref]\n\n[ref]: docs/a_b_c.md "Title"'),
+    '<p><a href="file:///docs/a_b_c.md">text</a>, <a href="file:///docs/a_b_c.md">ref</a> and <img src="file:///docs/a_b_c.md" alt="alt"></p>');
+  assert.match(renderMarkdown("Text[^1]\n\n[^1]: See [r].\n\n[r]: https://example.com/"), /See <a href="https:\/\/example\.com\/">r<\/a>\./);
+});
+
+test("treats a backslash before punctuation as an escape", () => {
+  assert.equal(renderMarkdown(String.raw`\*x\* \_y\_ \[z\] \<kbd> 1\. \\`), "<p>*x* _y_ [z] &lt;kbd&gt; 1. \\</p>");
+});
+
+test("keeps escaped pipes and pipes in code inside their table cell", () => {
+  const cells = (row, header = "| a | b |") => {
+    const html = compact(`${header}\n| --- | --- |\n${row}`);
+    return [...html.matchAll(/<t[hd]>(.*?)<\/t[hd]>/g)].map((match) => match[1]);
+  };
+  assert.deepEqual(cells(String.raw`| x \| y | z |`), ["a", "b", "x | y", "z"]);
+  assert.deepEqual(cells("| `x|y` | ``p|`q`` |"), ["a", "b", "<code>x|y</code>", "<code>p|`q</code>"]);
+  assert.deepEqual(cells(String.raw`| ${"`x\\|y`"} | z |`), ["a", "b", "<code>x|y</code>", "z"]);
+  assert.deepEqual(cells("| c | d |", "| `a|b` | b |"), ["<code>a|b</code>", "b", "c", "d"]);
+  assert.deepEqual(cells("| `x|y` | z | extra |"), ["a", "b", "<code>x|y</code>", "z"]);
+  // Valid rows keep GitHub's cell boundaries.
+  assert.deepEqual(cells("| ` | ` |"), ["a", "b", "`", "`"]);
+  assert.match(renderMarkdown("| a |\n| --- |\n| `x|y` |\n\nAfter `p|q`"), /<p>After <code>p\|q<\/code><\/p>$/);
+});
+
+test("rebuilds the HTML tags READMEs commonly use", () => {
+  const base = { baseUrl: "file:///repo/README.md" };
+  assert.equal(renderMarkdown(`<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dark.png 1x, docs/dark@2x.png 2x">
+  <img src="docs/light.png?a=1&amp;b=2" width="450" alt="A &quot;b&quot;" class="x" loading=lazy>
+</picture>`, base), '<p><picture> <source srcset="file:///repo/docs/dark.png 1x, file:///repo/docs/dark@2x.png 2x" media="(prefers-color-scheme: dark)"> ' +
+    '<img src="file:///repo/docs/light.png?a=1&amp;b=2" alt="A &quot;b&quot;" width="450"> </picture></p>');
+  assert.equal(renderMarkdown("<KBD>Ctrl</KBD> H<sub>2</sub>O x<sup>2</sup> a<br/>b"),
+    "<p><kbd>Ctrl</kbd> H<sub>2</sub>O x<sup>2</sup> a<br>b</p>");
+  assert.equal(compact('<p align="center">\n  <img src="a.png">\n</p>\n\n<div align="center">\n\n# Title\n\n</div>', base),
+    '<p><img src="file:///repo/a.png" alt=""></p><h1 id="title">Title</h1>');
+});
+
+test("renders details with Markdown inside", () => {
+  assert.equal(compact("<details>\n<summary>**More**</summary>\n\n- a\n- b\n</details>\n\nAfter"),
+    "<details><summary><strong>More</strong></summary><ul><li>a</li><li>b</li></ul></details><p>After</p>");
+  assert.equal(compact("<details open><summary>s</summary>x</details>"), "<details open><summary>s</summary><p>x</p></details>");
+  assert.equal(compact("<details>\n<summary>a</summary>\n\n<details>\n<summary>b</summary>\n\nx\n\n</details>\n</details>"),
+    "<details><summary>a</summary><details><summary>b</summary><p>x</p></details></details>");
+});
+
+test("hides HTML comments but not comments inside code", () => {
+  assert.equal(renderMarkdown("a <!-- b --> c\n\n<!--\none\n\n# two\n-->\nd\n\n<!-- e -->"), "<p>a  c</p>\n<p>d</p>");
+  assert.equal(renderMarkdown("`<!-- a -->`"), "<p><code>&lt;!-- a --&gt;</code></p>");
+  assert.match(renderMarkdown("```\n<!-- a -->\n```"), /&lt;!-- a --&gt;/);
+  assert.equal(renderMarkdown("a\n\n<!-- open\n\n# b"), '<p>a</p>\n<p>&lt;!-- open</p>\n<h1 id="b">b</h1>');
+});
+
+test("shows tags without a partner as text and leaves the rest of the page alone", () => {
+  assert.equal(compact("<details>\n\ntext\n\n# After"), '<p>&lt;details&gt;</p><p>text</p><h1 id="after">After</h1>');
+  assert.equal(compact("- <details>\n- b\n\n</details>\n\nafter"), "<ul><li>&lt;details&gt;</li><li>b</li></ul><p>&lt;/details&gt;</p><p>after</p>");
+  assert.equal(renderMarkdown("<sup>a **b</sup> c**\n\nafter</kbd>"), "<p>&lt;sup&gt;a <strong>b&lt;/sup&gt; c</strong></p>\n<p>after&lt;/kbd&gt;</p>");
+  assert.equal(renderMarkdown("Use the <div> element, </summary> or <source srcset=a.png>"),
+    "<p>Use the &lt;div&gt; element, &lt;/summary&gt; or &lt;source srcset=a.png&gt;</p>");
+  assert.equal(renderMarkdown('<script>x</script> <a href="b">c</a> <h1>d</h1>'),
+    "<p>&lt;script&gt;x&lt;/script&gt; &lt;a href=&quot;b&quot;&gt;c&lt;/a&gt; &lt;h1&gt;d&lt;/h1&gt;</p>");
+});
+
+test("drops event handlers, unsafe addresses and attribute breakouts", () => {
+  const allowed = new Set([
+    "id", "href", "src", "srcset", "alt", "media", "type", "width", "height", "open", "start", "class", "role", "aria-label", "aria-hidden"
+  ]);
+  for (const markdown of [
+    '<img src="a.png" onerror="alert(1)" onload=alert(1) style="x">',
+    "<img src='x\"onerror=alert(1) y=\"'>",
+    '<img src="a.png" alt="&quot; onerror=&quot;alert(1)">',
+    '<img src="a.png" width="1&quot; onerror=&quot;alert(1)" height="1 onload=alert(1)">',
+    '<img src="javascript:alert(1)" alt="j"> <img src="data:text/html,<script>alert(1)</script>" alt="d">',
+    '<img src=" java&#115;cript:alert(1)">',
+    '<picture><source srcset="javascript:alert(1) 1x, data:text/html,x 2x" onload="alert(1)"><img src="a.png"></picture>',
+    '<picture><source srcset="a.png 1x" media="&quot; onload=&quot;alert(1)" type="$&amp;$\'"><img src="a.png"></picture>',
+    '<details open ontoggle="alert(1)"><summary onclick="alert(1)">s</summary>x</details>',
+    '<kbd onclick="alert(1)">k</kbd><sub onmouseover=alert(1)>s</sub><br onclick="alert(1)">',
+    '<img src="a.png" / onerror="alert(1)"> <img/onerror=alert(1) src=x> <img src="a.png" "onerror=alert(1)">',
+    "[a](javascript:alert(1)) [b](<data:text/html,x>) ![c](javascript:alert(1)) ![d](vbscript:x) <javascript:alert(1)>",
+    "[a][x] [b][y] ![c][x]\n\n[x]: javascript:alert(1)\n[y]: data:text/html,<script>alert(1)</script>",
+    `[a](b.md "x' onclick='alert(1)") [a](b.md 'x" onclick="alert(1)') ![a](b.png "$&$'\\" onerror=alert(1)")`,
+    '[a](https://example.com/"onclick="alert(1)) ![a](x"onerror="alert(1).png)',
+    '![see https://example.com/ onerror=alert(1) x](a.png) <img src="a.png" alt="https://example.com/ onerror=alert(1)">',
+    '![<img src=x onerror=alert(1)> `"` <kbd>](a.png)',
+    "> [!note]- <img src=x onerror=alert(1)> \"onclick=alert(1)\n> x"
+  ]) {
+    const html = renderMarkdown(markdown);
+    for (const name of attributeNames(html.replace(/ data-callout-toggle| data-callout="note"| aria-expanded="false"/g, ""))) {
+      assert.ok(allowed.has(name) || name === "hidden", `${name} in ${html}`);
+    }
+    assert.doesNotMatch(html, /(?:href|src|srcset)="[^"]*(?:javascript|vbscript|data):/i, html);
+  }
+});
+
+test("never nests HTML tags wrongly, whatever order they come in", () => {
+  const parts = [
+    "<details>", "</details>", "<summary>", "</summary>", "<kbd>", "</kbd>", "<picture>", "</picture>", '<img src="a" onerror="x">',
+    "<p>", "</p>", "<!--", "-->", "**", "[", "](b)", "\n\n", "\n- ", "\n> ", "`"
+  ];
+  const isBalanced = (html) => {
+    const open = [];
+    for (const [, close, name] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)[^>]*>/g)) {
+      if (["img", "br", "source", "input"].includes(name)) continue;
+      if (!close) open.push(name);
+      else if (open.pop() !== name) return false;
+    }
+    return !open.length;
+  };
+  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+    const markdown = `${a}w${b}x${c}y${d}z`;
+    const html = renderMarkdown(markdown);
+    assert.equal(attributeNames(html).has("onerror"), false, html);
+    assert.ok(isBalanced(html), `${markdown}\n${html}`);
+  }
+});
+
+test("applies emphasis next to Chinese, Japanese and Korean punctuation", () => {
+  assert.equal(renderMarkdown("これは**「重要」**です。**注意：**必ず"), "<p>これは<strong>「重要」</strong>です。<strong>注意：</strong>必ず</p>");
+});
+
+test("links only addresses that start with a scheme", () => {
+  assert.equal(renderMarkdown("README.md example.com ~~https://example.com/a~~ file:///a/b_c_d.md."),
+    '<p>README.md example.com <del><a href="https://example.com/a">https://example.com/a</a></del> <a href="file:///a/b_c_d.md">file:///a/b_c_d.md</a>.</p>');
+});

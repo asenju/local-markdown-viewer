@@ -1,23 +1,26 @@
 (function (root, factory) {
   "use strict";
 
-  const api = factory();
-  if (typeof module === "object" && module.exports) {
+  const isNode = typeof module === "object" && module.exports;
+  const api = factory(isNode ? require("./vendor/markdown-it.min.js") : root.markdownit);
+  if (isNode) {
     module.exports = api;
   }
   if (root) {
     root.MarkdownViewerCore = api;
   }
-})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+})(typeof globalThis !== "undefined" ? globalThis : this, function (markdownIt) {
   "use strict";
+
+  const md = createParser();
 
   function renderMarkdown(markdown, options = {}) {
     const frontmatter = extractFrontmatter(markdown);
-    const footnoteData = extractFootnotes(frontmatter.body);
-    const state = {
+    const env = {
       baseUrl: options.baseUrl || "file:///",
-      footnoteRefCounts: new Map(),
-      footnotes: footnoteData.footnotes,
+      footnoteIds: new Map(),
+      footnotes: [],
+      footnotesByLabel: new Map(),
       headingIds: new Map()
     };
     const sections = [];
@@ -25,9 +28,9 @@
     if (frontmatter.properties.length) {
       sections.push(renderProperties(frontmatter.properties));
     }
-    sections.push(renderBlocks(footnoteData.body, state));
-    if (state.footnotes.length) {
-      sections.push(renderFootnotes(state));
+    sections.push(md.render(frontmatter.body, env).trimEnd());
+    if (env.footnotes.length) {
+      sections.push(renderFootnotes(env));
     }
     return sections.filter(Boolean).join("\n");
   }
@@ -109,64 +112,613 @@
     return trimmed;
   }
 
-  function extractFootnotes(markdown) {
-    const lines = String(markdown).replace(/\r\n?/g, "\n").split("\n");
-    const bodyLines = [];
-    const footnotes = [];
-    const usedIds = new Map();
-    let activeFence = null;
-    let index = 0;
+  // markdown-it parses the document with raw HTML turned off. The rules below add
+  // the syntax it does not have and write the viewer's own markup.
+  function createParser() {
+    const parser = markdownIt({ html: false });
+    const { block, core, inline, renderer: { rules } } = parser;
 
-    while (index < lines.length) {
-      const line = lines[index];
-      const fence = matchFenceStart(line);
-      if (fence && !activeFence) {
-        activeFence = fence;
-        bodyLines.push(line);
-        index += 1;
-        continue;
+    // safeUrl checks and normalizes every address when it is written out.
+    parser.validateLink = () => true;
+    parser.normalizeLink = parser.normalizeLinkText = (url) => url;
+    parser.linkify.add("file:", { validate: matchFileUrl });
+
+    inline.State = class extends inline.State {
+      scanDelims(start, canSplitWord) {
+        return allowCjkEmphasis(this.src, start, canSplitWord, super.scanDelims(start, canSplitWord));
       }
+    };
 
-      if (activeFence && isFenceClose(line, activeFence)) {
-        activeFence = null;
-        bodyLines.push(line);
-        index += 1;
-        continue;
-      }
+    // markdown-it's own table rule is the first in its list.
+    const [tableRule] = block.ruler.getRules("");
+    block.ruler.at("table", (...args) => tableWithCodePipes(tableRule, ...args), { alt: ["paragraph", "reference"] });
+    block.ruler.before("table", "math_block", mathBlock, { alt: ["paragraph", "reference", "blockquote", "list"] });
+    block.ruler.before("blockquote", "callout", calloutBlock);
+    block.ruler.before("reference", "footnote", footnoteBlock, { alt: ["paragraph", "reference"] });
+    block.ruler.at("html_block", htmlBlock, { alt: ["paragraph", "reference", "blockquote"] });
+    inline.ruler.at("linkify", bareUrl);
+    inline.ruler.before("escape", "math_inline", mathInline);
+    inline.ruler.after("image", "footnote_reference", footnoteReference);
+    inline.ruler.at("html_inline", htmlInline);
+    core.ruler.push("finish_tokens", finishTokens);
 
-      const definition = !activeFence && line.match(/^\[\^([^\]]+)\]:\s*(.*)$/);
-      if (!definition) {
-        bodyLines.push(line);
-        index += 1;
-        continue;
-      }
+    rules.text = (tokens, index) => escapeHtml(tokens[index].content);
+    rules.code_inline = (tokens, index) => `<code>${escapeHtml(tokens[index].content)}</code>`;
+    rules.softbreak = () => " ";
+    rules.hardbreak = () => "<br>";
+    rules.s_open = () => "<del>";
+    rules.s_close = () => "</del>";
+    rules.link_open = (tokens, index, options, env) => {
+      env.linkHref = safeUrl(tokens[index].attrGet("href"), env.baseUrl, true);
+      return env.linkHref ? `<a href="${env.linkHref}">` : "";
+    };
+    rules.link_close = (tokens, index, options, env) => (env.linkHref ? "</a>" : "");
+    rules.image = (tokens, index, options, env) => {
+      return renderImage({ src: tokens[index].attrGet("src"), alt: plainText(tokens[index].children) }, env);
+    };
+    rules.html_tag = (tokens, index, options, env) => renderHtmlTag(tokens[index], env);
+    rules.math_inline = (tokens, index) => renderMath(tokens[index].content, false);
+    rules.math_block = (tokens, index) => `${renderMath(tokens[index].content, true)}\n`;
+    rules.task_checkbox = (tokens, index) => `<input type="checkbox" disabled${tokens[index].meta.checked ? " checked" : ""}> `;
+    rules.footnote_reference = (tokens, index) => renderFootnoteReference(tokens[index].meta);
+    rules.fence = rules.code_block = (tokens, index) => {
+      return renderCodeBlock(tokens[index].content.replace(/\n$/, ""), tokens[index].info.trim().split(/\s/)[0]);
+    };
+    rules.table_open = () => '<div class="mv-table-wrap">\n<table>\n';
+    rules.table_close = () => "</table>\n</div>\n";
+    rules.th_open = rules.td_open = renderCellStart;
+    rules.callout_open = renderCalloutStart;
+    rules.callout_body = renderCalloutBody;
+    rules.callout_close = () => "</div></aside>\n";
 
-      const content = [definition[2]];
-      index += 1;
-      while (index < lines.length) {
-        const continuation = lines[index].match(/^(?: {2,}|\t)(.*)$/);
-        if (!continuation) {
-          break;
-        }
-        content.push(continuation[1]);
-        index += 1;
-      }
+    return parser;
+  }
 
-      const label = definition[1].trim();
-      const baseId = slugify(label) || "note";
-      const duplicateCount = usedIds.get(baseId) || 0;
-      usedIds.set(baseId, duplicateCount + 1);
-      footnotes.push({
-        content: content.join("\n"),
-        id: duplicateCount ? `${baseId}-${duplicateCount + 1}` : baseId,
-        index: footnotes.length + 1,
-        label,
-        references: []
-      });
-      bodyLines.push("");
+  function uniqueId(counts, baseId) {
+    const duplicateCount = counts.get(baseId) || 0;
+    counts.set(baseId, duplicateCount + 1);
+    return duplicateCount ? `${baseId}-${duplicateCount + 1}` : baseId;
+  }
+
+  function lineText(state, line) {
+    return state.src.slice(state.bMarks[line] + state.tShift[line], state.eMarks[line]);
+  }
+
+  function isIndentedCode(state, line) {
+    return state.sCount[line] - state.blkIndent >= 4;
+  }
+
+  // Finds the next closing marker. Remembering the last answer keeps a file full of
+  // unclosed markers from being searched to its end for each one.
+  function findMarker(state, marker, from) {
+    const found = (state.foundMarkers ??= {})[marker];
+    if (found && from >= found.from && (found.at < 0 || from <= found.at)) {
+      return found.at;
+    }
+    const at = state.src.indexOf(marker, from);
+    state.foundMarkers[marker] = { at, from };
+    return at;
+  }
+
+  // Links a bare address at the start of the text or after a space, "(" or emphasis mark.
+  function bareUrl(state, silent) {
+    const { pos, src } = state;
+    if (state.linkLevel || !src.startsWith("://", pos)) {
+      return false;
+    }
+    const scheme = src.slice(Math.max(0, pos - 6), pos).match(/(?:^|[\s(*_~])(https?|file)$/i)?.[1];
+    const link = scheme && state.md.linkify.matchAtStart(src.slice(pos - scheme.length, state.posMax));
+    if (!link || (!silent && !state.pending.endsWith(scheme))) {
+      return false;
+    }
+    // Closing emphasis marks such as ** stay outside the link.
+    let end = link.url.length;
+    while ("*_~".includes(link.url[end - 1])) {
+      end -= 1;
+    }
+    const url = link.url.slice(0, end);
+    if (!silent) {
+      state.pending = state.pending.slice(0, -scheme.length);
+      state.push("link_open", "a", 1).attrs = [["href", url]];
+      state.push("text", "", 0).content = url;
+      state.push("link_close", "a", -1);
+    }
+    state.pos += url.length - scheme.length;
+    return true;
+  }
+
+  function matchFileUrl(text, position, linkify) {
+    const pattern = new RegExp(`^//[^\\s/<>]*${linkify.re.src_path}`, "i");
+    return text.slice(position).match(pattern)?.[0].length || 0;
+  }
+
+  // CommonMark needs a space or punctuation around some emphasis marks. Chinese,
+  // Japanese and Korean text has no spaces, so **「強調」**です would show its asterisks.
+  function allowCjkEmphasis(src, start, canSplitWord, run) {
+    const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]/u;
+    const before = src[start - 1] || " ";
+    const after = src[start + run.length] || " ";
+    if (canSplitWord && (cjk.test(before) || cjk.test(after))) {
+      run.can_open = /\S/.test(after);
+      run.can_close = /\S/.test(before);
+    }
+    return run;
+  }
+
+  // A pipe inside `code` ends the table cell in GitHub's rules, and the cells that no
+  // longer fit are dropped. When a row has too many cells, keep its code together by
+  // hiding those pipes behind \u0000, which markdown-it never leaves in the source.
+  function tableWithCodePipes(tableRule, state, startLine, endLine, silent) {
+    if (startLine + 2 > endLine || !/^[\s|:-]+$/.test(lineText(state, startLine + 1))) {
+      return false;
+    }
+    const countCells = (row) => row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).length;
+    const columns = countCells(lineText(state, startLine + 1));
+    const rows = [];
+    let changed = false;
+    for (let line = startLine; line < endLine && !state.isEmpty(line); line += 1) {
+      const row = lineText(state, line);
+      const hidden = row.includes("`") && countCells(row) > columns
+        ? row.replace(/(?<!`)(`+)(?!`).*?[^`]\1(?!`)/g, (code) => code.replace(/(?<!\\)\|/g, "\u0000"))
+        : row;
+      changed ||= hidden !== row;
+      rows.push(hidden);
+    }
+    if (!changed) {
+      return tableRule(state, startLine, endLine, silent);
     }
 
-    return { body: bodyLines.join("\n"), footnotes };
+    // Parse a copy that holds only this table, so a long document is not copied for each one.
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(state)), state, {
+      bMarks: [], eMarks: [], foundMarkers: {}, src: ""
+    });
+    rows.forEach((row, index) => {
+      const line = startLine + index;
+      copy.src += " ".repeat(state.tShift[line]);
+      copy.bMarks[line] = copy.src.length - state.tShift[line];
+      copy.src += row;
+      copy.eMarks[line] = copy.src.length;
+      copy.src += "\n";
+    });
+    const firstToken = state.tokens.length;
+    const matched = tableRule(copy, startLine, startLine + rows.length, silent);
+    if (matched && !silent) {
+      state.line = copy.line;
+      state.tokens.slice(firstToken).forEach((token) => {
+        token.content = token.content.replace(/\u0000/g, "|");
+      });
+    }
+    return matched;
+  }
+
+  function mathBlock(state, startLine, endLine, silent) {
+    const start = state.bMarks[startLine] + state.tShift[startLine];
+    if (!state.src.startsWith("\\[", start) || findMarker(state, "\\]", start) < 0) {
+      return false;
+    }
+    let line = startLine;
+    while (line < endLine && !/\\\]\s*$/.test(lineText(state, line))) {
+      line += 1;
+      if (line < endLine && state.sCount[line] < state.blkIndent && !state.isEmpty(line)) {
+        return false;
+      }
+    }
+    if (line >= endLine) {
+      return false;
+    }
+    if (!silent) {
+      const token = state.push("math_block", "", 0);
+      token.content = state.getLines(startLine, line + 1, state.blkIndent, false).trim().slice(2, -2).trim();
+      state.line = line + 1;
+    }
+    return true;
+  }
+
+  function mathInline(state, silent) {
+    const start = state.pos + 2;
+    if (!state.src.startsWith("\\(", state.pos)) {
+      return false;
+    }
+    const end = findMarker(state, "\\)", start + 1);
+    if (end < 0 || end + 2 > state.posMax) {
+      return false;
+    }
+    if (!silent) {
+      state.push("math_inline", "", 0).content = state.src.slice(start, end);
+    }
+    state.pos = end + 2;
+    return true;
+  }
+
+  function calloutBlock(state, startLine, endLine) {
+    const callout = !isIndentedCode(state, startLine) &&
+      lineText(state, startLine).match(/^(>\s?)\[!([A-Za-z0-9_-]+)\]([+-])?(.*)$/);
+    if (!callout) {
+      return false;
+    }
+
+    const type = normalizeCalloutType(callout[2]);
+    const meta = { expanded: callout[3] !== "-", foldable: Boolean(callout[3]), type };
+    state.push("callout_open", "", 1).meta = meta;
+    const title = state.push("inline", "", 0);
+    title.content = callout[4].trim() || calloutTitle(type);
+    title.children = [];
+    state.push("callout_body", "", 0).meta = meta;
+
+    // With its title cut off, the rest is an ordinary quote.
+    const quote = state.tokens.length;
+    const lineEnd = state.eMarks[startLine];
+    state.eMarks[startLine] = state.bMarks[startLine] + state.tShift[startLine] + callout[1].length;
+    state.md.block.ruler.getRules("").some((rule) => rule(state, startLine, endLine, false));
+    state.eMarks[startLine] = lineEnd;
+    state.tokens[quote].hidden = true;
+    state.tokens.at(-1).hidden = true;
+    state.push("callout_close", "", -1);
+    return true;
+  }
+
+  function footnoteBlock(state, startLine, endLine, silent) {
+    const definition = !isIndentedCode(state, startLine) &&
+      lineText(state, startLine).match(/^\[\^([^\]]+)\]:[ \t]*/);
+    if (!definition) {
+      return false;
+    }
+    if (silent) {
+      return true;
+    }
+
+    const { env } = state;
+    const label = definition[1].trim();
+    const footnote = {
+      id: uniqueId(env.footnoteIds, slugify(label) || "note"),
+      index: env.footnotes.length + 1,
+      references: [],
+      tokens: []
+    };
+    env.footnotes.push(footnote);
+    if (!env.footnotesByLabel.has(label)) {
+      env.footnotesByLabel.set(label, footnote);
+    }
+
+    // Lines indented by two or more spaces belong to the footnote.
+    const lineStart = [state.bMarks[startLine], state.tShift[startLine], state.sCount[startLine]];
+    state.push("footnote_open", "", 1).meta = footnote;
+    state.blkIndent += 2;
+    state.bMarks[startLine] += state.tShift[startLine] + definition[0].length;
+    state.tShift[startLine] = 0;
+    state.sCount[startLine] = state.blkIndent;
+    state.md.block.tokenize(state, startLine, endLine);
+    state.blkIndent -= 2;
+    [state.bMarks[startLine], state.tShift[startLine], state.sCount[startLine]] = lineStart;
+    state.push("footnote_close", "", -1);
+    return true;
+  }
+
+  function footnoteReference(state, silent) {
+    if (state.linkLevel || !state.src.startsWith("[^", state.pos)) {
+      return false;
+    }
+    const end = state.src.indexOf("]", state.pos);
+    if (end < 0 || end >= state.posMax || end - state.pos > 1000) {
+      return false;
+    }
+    const footnote = state.env.footnotesByLabel.get(state.src.slice(state.pos + 2, end).trim());
+    if (!footnote) {
+      return false;
+    }
+    if (!silent) {
+      const token = state.push("footnote_reference", "", 0);
+      token.content = state.src.slice(state.pos, end + 1);
+      token.meta = { footnote };
+    }
+    state.pos = end + 1;
+    return true;
+  }
+
+  // The only HTML the viewer accepts. A tag is never copied to the page: it is written
+  // again from its name and the attributes read in renderHtmlTag.
+  const HTML_TAG = /<(\/?)(img|picture|source|br|details|summary|kbd|sub|sup|p|div)((?:\s+[a-z][\w:.-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?){0,50})\s*\/?>/iy;
+  const HTML_ATTRIBUTE = /([a-z][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
+  const HTML_BLOCK_START = /^<\/?(?:details|summary|p|div)(?:[\s/>]|$)/i;
+  const BLOCK_TAGS = new Set(["details", "summary", "p", "div"]);
+  const VOID_TAGS = new Set(["img", "source", "br"]);
+
+  // Hides comments, which may contain blank lines, and starts a new paragraph at a block tag.
+  function htmlBlock(state, startLine, endLine, silent) {
+    const text = lineText(state, startLine);
+    if (isIndentedCode(state, startLine) || !text.startsWith("<!--")) {
+      return silent && HTML_BLOCK_START.test(text);
+    }
+    const end = findMarker(state, "-->", state.eMarks[startLine] - text.length + 2) + 3;
+    let line = startLine;
+    while (line < endLine && state.eMarks[line] < end) {
+      line += 1;
+    }
+    const hasTextAfter = line < endLine && state.src.slice(end, state.eMarks[line]).trim();
+    if (end < 3 || line >= endLine || (hasTextAfter && line === startLine)) {
+      return false;
+    }
+    if (!silent) {
+      state.line = hasTextAfter ? line : line + 1;
+      if (hasTextAfter) {
+        state.bMarks[line] = state.skipSpaces(end);
+        state.tShift[line] = 0;
+        state.sCount[line] = state.blkIndent;
+      }
+    }
+    return true;
+  }
+
+  function htmlInline(state, silent) {
+    const { pos, posMax, src } = state;
+    if (src.startsWith("<!--", pos)) {
+      const end = findMarker(state, "-->", pos + 2) + 3;
+      if (end < 3 || end > posMax) {
+        return false;
+      }
+      state.pos = end;
+      return true;
+    }
+
+    HTML_TAG.lastIndex = pos;
+    const tag = HTML_TAG.exec(src);
+    if (!tag || HTML_TAG.lastIndex > posMax) {
+      return false;
+    }
+    if (!silent) {
+      const token = state.push("html_tag", "", 0);
+      token.content = tag[0];
+      token.meta = { attributes: tag[3], closing: Boolean(tag[1]), name: tag[2].toLowerCase(), paired: false };
+    }
+    state.pos = HTML_TAG.lastIndex;
+    return true;
+  }
+
+  function finishTokens(state) {
+    const { env, Token, tokens } = state;
+    pairHtmlTags(tokens);
+
+    const outputs = [[]];
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index];
+      const output = outputs.at(-1);
+      if (token.type === "footnote_open") {
+        outputs.push(token.meta.tokens);
+        continue;
+      }
+      if (token.type === "footnote_close") {
+        outputs.pop();
+        continue;
+      }
+      if (token.type === "heading_open") {
+        token.attrSet("id", uniqueId(env.headingIds, slugify(tokens[index + 1].content) || "section"));
+      }
+      if (token.type === "inline") {
+        token.children.forEach(numberFootnoteReference);
+      }
+      if (token.type === "paragraph_open") {
+        const [text, close] = tokens.slice(index + 1, index + 3);
+        text.children.forEach(numberFootnoteReference);
+        if (output.at(-1)?.type === "list_item_open") {
+          addTaskCheckbox(text, Token);
+        }
+        splitParagraph(token, text, close, Token).forEach((part) => output.push(part));
+        index += 2;
+        continue;
+      }
+      output.push(token);
+    }
+    state.tokens = outputs[0];
+  }
+
+  function numberFootnoteReference(token) {
+    if (token.type === "footnote_reference") {
+      const { id, references } = token.meta.footnote;
+      token.meta.id = references.length ? `fnref-${id}-${references.length + 1}` : `fnref-${id}`;
+      references.push(token.meta.id);
+    }
+  }
+
+  function addTaskCheckbox(text, Token) {
+    const task = text.content.match(/^\[([ xX])\][ \t]+(?=\S)/);
+    const first = text.children[0];
+    if (!task || first?.type !== "text") {
+      return;
+    }
+    const checkbox = new Token("task_checkbox", "", 0);
+    checkbox.meta = { checked: task[1] !== " " };
+    first.content = first.content.slice(task[0].length);
+    text.children.unshift(checkbox);
+  }
+
+  // Finds the tags that open and close inside the same block or the same emphasis or
+  // link. A tag without a partner stays text, so it cannot affect what follows it.
+  function pairHtmlTags(tokens) {
+    const openBlocks = [];
+    tokens.forEach((token, index) => {
+      if (token.type !== "inline") {
+        if (!token.type.startsWith("paragraph_")) {
+          trackNesting(openBlocks, token);
+        }
+        return;
+      }
+
+      const inParagraph = tokens[index - 1].type === "paragraph_open";
+      const openInline = [];
+      token.children.forEach((child) => {
+        if (child.type !== "html_tag") {
+          trackNesting(openInline, child);
+          return;
+        }
+        const { closing, name } = child.meta;
+        if (VOID_TAGS.has(name)) {
+          child.meta.paired = !closing && (name !== "source" || isOpenTag(openInline.at(-1), "picture"));
+        } else if (!BLOCK_TAGS.has(name)) {
+          matchHtmlTag(openInline, child);
+        } else if (inParagraph && !openInline.length &&
+          (name !== "summary" || closing || isOpenTag(openBlocks.at(-1), "details"))) {
+          matchHtmlTag(openBlocks, child);
+        }
+      });
+    });
+  }
+
+  function isOpenTag(token, name) {
+    return token?.type === "html_tag" && token.meta.name === name;
+  }
+
+  function trackNesting(open, token) {
+    if (token.nesting === 1) {
+      open.push(token);
+    } else if (token.nesting === -1) {
+      while (open.pop()?.type === "html_tag") {
+        // Tags left open inside this element have no partner.
+      }
+    }
+  }
+
+  function matchHtmlTag(open, tag) {
+    if (!tag.meta.closing) {
+      open.push(tag);
+      return;
+    }
+    // The limit keeps thousands of unclosed tags from slowing the page down.
+    const limit = Math.max(0, open.length - 100);
+    for (let index = open.length - 1; index >= limit && open[index].type === "html_tag"; index -= 1) {
+      if (isOpenTag(open[index], tag.meta.name)) {
+        open[index].meta.paired = true;
+        tag.meta.paired = true;
+        open.length = index;
+        return;
+      }
+    }
+  }
+
+  // Block tags cannot sit inside <p>, so the text around them becomes separate paragraphs.
+  function splitParagraph(open, text, close, Token) {
+    const parts = [];
+    let start = 0;
+    const isBlank = (token) => token.type === "softbreak" || (token.type === "text" && /^[ \t]*$/.test(token.content));
+    const addText = (end) => {
+      let children = text.children.slice(start, end);
+      const first = children.findIndex((token) => !isBlank(token));
+      if (first < 0) {
+        return;
+      }
+      children = children.slice(first, children.findLastIndex((token) => !isBlank(token)) + 1);
+      const part = Object.assign(new Token("inline", "", 0), { children });
+      const inSummary = isOpenTag(parts.at(-1), "summary") && !parts.at(-1).meta.closing;
+      parts.push(...(inSummary ? [part] : [open, part, close]));
+    };
+
+    text.children.forEach((token, index) => {
+      if (token.type === "html_tag" && token.meta.paired && BLOCK_TAGS.has(token.meta.name)) {
+        addText(index);
+        parts.push(token);
+        start = index + 1;
+      }
+    });
+    addText(text.children.length);
+    return parts;
+  }
+
+  function renderHtmlTag({ content, meta: { attributes, closing, name, paired } }, env) {
+    if (!paired) {
+      return escapeHtml(content);
+    }
+    // These wrappers only carry alignment, which the viewer does not use.
+    if (name === "p" || name === "div") {
+      return "";
+    }
+    if (closing) {
+      return `</${name}>`;
+    }
+
+    const values = readAttributes(attributes);
+    if (name === "img") {
+      return renderImage(values, env);
+    }
+    if (name === "source") {
+      const srcset = safeSrcset(values.srcset, env.baseUrl);
+      const media = values.media ? ` media="${escapeHtml(values.media)}"` : "";
+      const type = values.type ? ` type="${escapeHtml(values.type)}"` : "";
+      return srcset ? `<source srcset="${srcset}"${media}${type}>` : "";
+    }
+    return name === "details" && "open" in values ? "<details open>" : `<${name}>`;
+  }
+
+  function readAttributes(source) {
+    const values = Object.create(null);
+    for (const [, name, double, single, bare] of source.matchAll(HTML_ATTRIBUTE)) {
+      const key = name.toLowerCase();
+      if (!(key in values)) {
+        // HTML has no backslash escapes, so only entities such as &amp; are decoded.
+        values[key] = md.utils.unescapeAll((double ?? single ?? bare ?? "").replace(/\\/g, "\\\\"));
+      }
+    }
+    return values;
+  }
+
+  function renderImage({ alt = "", height, src = "", srcset, width }, env) {
+    const safeSrc = src && safeUrl(src, env.baseUrl);
+    if (!safeSrc) {
+      return escapeHtml(alt);
+    }
+    const safeSet = safeSrcset(srcset, env.baseUrl);
+    const size = (name, value) => (/^\d+(?:px|%)?$/.test(value) ? ` ${name}="${value}"` : "");
+    return `<img src="${safeSrc}"${safeSet ? ` srcset="${safeSet}"` : ""} alt="${escapeHtml(alt)}"${size("width", width)}${size("height", height)}>`;
+  }
+
+  function safeSrcset(value = "", baseUrl) {
+    const words = value.trim().split(/\s+/);
+    const candidates = [];
+    for (let index = 0; index < words.length; index += 1) {
+      const url = words[index].replace(/^,+/, "").replace(/,$/, "");
+      const size = words[index].endsWith(",") ? null : words[index + 1]?.match(/^(\d+(?:\.\d+)?[wx]),?$/);
+      const safe = url && safeUrl(url, baseUrl);
+      if (safe) {
+        candidates.push(size ? `${safe} ${size[1]}` : safe);
+      }
+      index += size ? 1 : 0;
+    }
+    return candidates.join(", ");
+  }
+
+  function plainText(tokens) {
+    return tokens.map((token) => {
+      if (token.type === "softbreak" || token.type === "hardbreak") {
+        return " ";
+      }
+      return token.type === "image" ? plainText(token.children) : token.content;
+    }).join("");
+  }
+
+  function renderCellStart(tokens, index) {
+    const align = tokens[index].attrGet("style")?.match(/right|center/)?.[0];
+    return `<${tokens[index].tag}${align ? ` class="mv-align-${align}"` : ""}>`;
+  }
+
+  function renderCalloutStart(tokens, index) {
+    const { expanded, foldable, type } = tokens[index].meta;
+    const title = foldable
+      ? `<button class="mv-callout-title" type="button" data-callout-toggle aria-expanded="${expanded}">`
+      : '<div class="mv-callout-title">';
+    return `
+      <aside class="mv-callout mv-callout-${type}" data-callout="${type}">
+        ${title}
+          <span class="mv-callout-marker" aria-hidden="true"></span>
+          <span class="mv-callout-title-text">`;
+  }
+
+  function renderCalloutBody(tokens, index) {
+    const { expanded, foldable } = tokens[index].meta;
+    return `</span>
+        ${foldable ? '<span class="mv-callout-chevron" aria-hidden="true"></span></button>' : "</div>"}
+        <div class="mv-callout-body"${expanded ? "" : " hidden"}>`;
+  }
+
+  function renderFootnoteReference({ footnote, id }) {
+    return `<sup class="mv-footnote-ref" id="${id}"><a href="#fn-${footnote.id}" role="doc-noteref" aria-label="Footnote ${footnote.index}">${footnote.index}</a></sup>`;
   }
 
   function renderProperties(properties) {
@@ -201,18 +753,15 @@
     return escapeHtml(value);
   }
 
-  function renderFootnotes(state) {
-    const headingBaseId = "footnotes";
-    const duplicateCount = state.headingIds.get(headingBaseId) || 0;
-    state.headingIds.set(headingBaseId, duplicateCount + 1);
-    const headingId = duplicateCount ? `${headingBaseId}-${duplicateCount + 1}` : headingBaseId;
-    const items = state.footnotes.map((footnote) => {
+  function renderFootnotes(env) {
+    const headingId = uniqueId(env.headingIds, "footnotes");
+    const items = env.footnotes.map((footnote) => {
       const backLinks = footnote.references.map((referenceId, index) => `
         <a class="mv-footnote-backref" href="#${referenceId}" aria-label="Return to reference ${index + 1} for footnote ${footnote.index}">↩</a>
       `).join("");
       return `
         <li id="fn-${footnote.id}">
-          ${renderBlocks(footnote.content, state)}
+          ${md.renderer.render(footnote.tokens, md.options, env).trimEnd()}
           ${backLinks ? `<span class="mv-footnote-backrefs">${backLinks}</span>` : ""}
         </li>
       `;
@@ -224,142 +773,6 @@
         <ol>${items}</ol>
       </section>
     `;
-  }
-
-  function renderBlocks(markdown, state) {
-    const lines = String(markdown).replace(/\r\n?/g, "\n").split("\n");
-    const blocks = [];
-    let index = 0;
-
-    while (index < lines.length) {
-      const line = lines[index];
-
-      if (!line.trim()) {
-        index += 1;
-        continue;
-      }
-
-      const fence = matchFenceStart(line);
-      if (fence) {
-        const codeLines = [];
-        index += 1;
-        while (index < lines.length && !isFenceClose(lines[index], fence)) {
-          codeLines.push(lines[index]);
-          index += 1;
-        }
-        if (index < lines.length) {
-          index += 1;
-        }
-        blocks.push(renderCodeBlock(codeLines.join("\n"), fence.language));
-        continue;
-      }
-
-      const setext = lines[index + 1]?.match(/^\s*(=+|-+)\s*$/);
-      if (setext && line.trim() && !isBlockBoundary(lines, index)) {
-        const level = setext[1][0] === "=" ? 1 : 2;
-        const title = line.trim();
-        const baseId = slugify(title) || "section";
-        const duplicateCount = state.headingIds.get(baseId) || 0;
-        state.headingIds.set(baseId, duplicateCount + 1);
-        const id = duplicateCount ? `${baseId}-${duplicateCount + 1}` : baseId;
-        blocks.push(`<h${level} id="${id}">${renderInline(title, state)}</h${level}>`);
-        index += 2;
-        continue;
-      }
-
-      const displayMath = extractDisplayMath(lines, index);
-      if (displayMath) {
-        blocks.push(renderMath(displayMath.expression, true));
-        index = displayMath.nextIndex;
-        continue;
-      }
-
-      const heading = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
-      if (heading) {
-        const level = heading[1].length;
-        const baseId = slugify(heading[2]) || "section";
-        const duplicateCount = state.headingIds.get(baseId) || 0;
-        state.headingIds.set(baseId, duplicateCount + 1);
-        const id = duplicateCount ? `${baseId}-${duplicateCount + 1}` : baseId;
-        blocks.push(`<h${level} id="${id}">${renderInline(heading[2], state)}</h${level}>`);
-        index += 1;
-        continue;
-      }
-
-      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
-        blocks.push("<hr>");
-        index += 1;
-        continue;
-      }
-
-      if (isTableStart(lines, index)) {
-        const tableRows = [lines[index]];
-        const alignments = parseTableAlignments(lines[index + 1]);
-        index += 2;
-        while (index < lines.length && isTableRow(lines[index])) {
-          tableRows.push(lines[index]);
-          index += 1;
-        }
-        blocks.push(renderTable(tableRows, state, alignments));
-        continue;
-      }
-
-      if (/^\s{0,3}>\s?/.test(line)) {
-        const quoteLines = [];
-        while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
-          quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
-          index += 1;
-        }
-        blocks.push(renderBlockquote(quoteLines, state));
-        continue;
-      }
-
-      if (isListItem(line)) {
-        const listLines = [];
-        const ordered = /^\s{0,3}\d+\.\s+/.test(line);
-        while (index < lines.length && isListItem(lines[index])) {
-          listLines.push(lines[index]);
-          index += 1;
-        }
-        blocks.push(renderList(listLines, ordered, state));
-        continue;
-      }
-
-      const paragraphLines = [line];
-      index += 1;
-      while (index < lines.length && lines[index].trim() && !isBlockBoundary(lines, index)) {
-        paragraphLines.push(lines[index]);
-        index += 1;
-      }
-      blocks.push(`<p>${renderParagraphLines(paragraphLines, state)}</p>`);
-    }
-
-    return blocks.join("\n");
-  }
-
-  function matchFenceStart(line) {
-    const match = String(line).match(/^\s*(`{3,}|~{3,})(\S*)\s*$/);
-    if (!match) {
-      return null;
-    }
-    return {
-      character: match[1][0],
-      length: match[1].length,
-      language: match[2]
-    };
-  }
-
-  function isFenceClose(line, fence) {
-    return new RegExp(`^\\s*${fence.character}{${fence.length},}\\s*$`).test(line);
-  }
-
-  function renderParagraphLines(lines, state) {
-    return lines.map((line, index) => {
-      const hardBreak = / {2,}$/.test(line) || /\\$/.test(line);
-      const content = line.replace(/ {2,}$/, "").replace(/\\$/, "").trim();
-      const separator = index === lines.length - 1 ? "" : hardBreak ? "<br>" : " ";
-      return `${renderInline(content, state)}${separator}`;
-    }).join("");
   }
 
   const LANGUAGE_ALIASES = {
@@ -524,37 +937,6 @@
     return html;
   }
 
-  function renderBlockquote(lines, state) {
-    const callout = lines[0]?.match(/^\[!([A-Za-z0-9_-]+)\]([+-])?\s*(.*)$/);
-    if (!callout) {
-      return `<blockquote>${renderBlocks(lines.join("\n"), state)}</blockquote>`;
-    }
-
-    const type = normalizeCalloutType(callout[1]);
-    const foldState = callout[2] || "";
-    const expanded = foldState !== "-";
-    const title = callout[3] || calloutTitle(type);
-    const body = renderBlocks(lines.slice(1).join("\n"), state);
-    const titleHtml = `
-      <span class="mv-callout-marker" aria-hidden="true"></span>
-      <span class="mv-callout-title-text">${renderInline(title, state)}</span>
-      ${foldState ? '<span class="mv-callout-chevron" aria-hidden="true"></span>' : ""}
-    `;
-    const header = foldState ? `
-      <button class="mv-callout-title" type="button" data-callout-toggle aria-expanded="${expanded}">
-        ${titleHtml}
-      </button>
-    ` : `<div class="mv-callout-title">${titleHtml}</div>`;
-    const hidden = expanded ? "" : " hidden";
-
-    return `
-      <aside class="mv-callout mv-callout-${type}" data-callout="${type}">
-        ${header}
-        <div class="mv-callout-body"${hidden}>${body}</div>
-      </aside>
-    `;
-  }
-
   function normalizeCalloutType(value) {
     const type = value.toLowerCase();
     const aliases = {
@@ -583,172 +965,6 @@
 
   function calloutTitle(type) {
     return type.charAt(0).toUpperCase() + type.slice(1);
-  }
-
-  function isBlockBoundary(lines, index) {
-    const line = lines[index];
-    return Boolean(matchFenceStart(line)) ||
-      /^\s*\\\[/.test(line) ||
-      /^(#{1,6})\s+/.test(line) ||
-      /^\s{0,3}>/.test(line) ||
-      /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line) ||
-      isListItem(line) ||
-      isTableStart(lines, index);
-  }
-
-  function extractDisplayMath(lines, startIndex) {
-    const firstLine = lines[startIndex].trim();
-    if (!firstLine.startsWith("\\[")) {
-      return null;
-    }
-
-    const expressionLines = [];
-    let index = startIndex;
-    let remainder = firstLine.slice(2);
-    while (index < lines.length) {
-      const closingMatch = remainder.match(/^(.*?)\\\]\s*$/);
-      if (closingMatch) {
-        expressionLines.push(closingMatch[1]);
-        return {
-          expression: expressionLines.join("\n").trim(),
-          nextIndex: index + 1
-        };
-      }
-      expressionLines.push(remainder);
-      index += 1;
-      remainder = lines[index] || "";
-    }
-
-    return null;
-  }
-
-  function isListItem(line) {
-    return /^\s{0,3}(?:[-+*]|\d+\.)\s+/.test(line);
-  }
-
-  function renderList(lines, ordered, state) {
-    const tag = ordered ? "ol" : "ul";
-    const items = lines.map((line) => {
-      let text = line.replace(/^\s{0,3}(?:[-+*]|\d+\.)\s+/, "");
-      const task = text.match(/^\[([ xX])\]\s+(.+)$/);
-      if (task) {
-        const checked = task[1].toLowerCase() === "x" ? " checked" : "";
-        text = `<input type="checkbox" disabled${checked}> ${renderInline(task[2], state)}`;
-      } else {
-        text = renderInline(text, state);
-      }
-      return `<li>${text}</li>`;
-    });
-    return `<${tag}>${items.join("")}</${tag}>`;
-  }
-
-  function isTableStart(lines, index) {
-    return isTableRow(lines[index]) && Boolean(lines[index + 1]?.match(/^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/));
-  }
-
-  function isTableRow(line) {
-    return typeof line === "string" && line.includes("|") && line.trim().length > 1;
-  }
-
-  // ":---" left, "---:" right, ":---:" center; plain "---" keeps the default.
-  function parseTableAlignments(separator) {
-    return splitTableRow(separator || "").map((cell) => {
-      const left = cell.startsWith(":");
-      const right = cell.endsWith(":");
-      if (left && right) return "center";
-      if (right) return "right";
-      return "";
-    });
-  }
-
-  function renderTable(rows, state, alignments = []) {
-    const headerCells = splitTableRow(rows[0]);
-    const bodyRows = rows.slice(1).map(splitTableRow);
-    const align = (index) => (alignments[index] ? ` class="mv-align-${alignments[index]}"` : "");
-    return `
-      <div class="mv-table-wrap">
-        <table>
-          <thead><tr>${headerCells.map((cell, i) => `<th${align(i)}>${renderInline(cell, state)}</th>`).join("")}</tr></thead>
-          <tbody>${bodyRows.map((row) => `<tr>${row.map((cell, i) => `<td${align(i)}>${renderInline(cell, state)}</td>`).join("")}</tr>`).join("")}</tbody>
-        </table>
-      </div>
-    `;
-  }
-
-  function splitTableRow(row) {
-    return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
-  }
-
-  function renderInline(text, state) {
-    // Each finished piece of HTML is set aside behind a \u0000 placeholder and
-    // put back at the end, so no later pattern can match inside a tag.
-    const pieces = [];
-    const setAside = (markup, plainText = "") => `\u0000${pieces.push({ markup, plainText }) - 1}\u0000`;
-    const putBack = (value, pick) => value.replace(/\u0000(\d+)\u0000/g, (_, index) => pick(pieces[index]));
-
-    let html = text.replace(/\u0000/g, "\uFFFD");
-    html = html.replace(/`([^`]+)`/g, (_, code) => setAside(`<code>${escapeHtml(code)}</code>`, code));
-    html = html.replace(/\\\((.+?)\\\)/g, (_, expression) => {
-      const source = putBack(expression, (piece) => piece.plainText);
-      return setAside(renderMath(source, false), source);
-    });
-
-    html = escapeHtml(html);
-    html = html.replace(/!\[([^\]]*)\]\(([^)\s\u0000]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (match, alt, src) => {
-      const safeSrc = safeUrl(src, state.baseUrl);
-      const altText = putBack(alt, (piece) => escapeHtml(piece.plainText));
-      return safeSrc ? setAside(`<img src="${safeSrc}" alt="${altText}">`) : match;
-    });
-    html = html.replace(/\[([^\]]+)\]\((?:&lt;([^\n\u0000]*?)&gt;|([^)\s\u0000]+))(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, bracketHref, href) => {
-      const safeHref = safeUrl(bracketHref ?? href, state.baseUrl, true);
-      return safeHref ? `${setAside(`<a href="${safeHref}">`)}${label}${setAside("</a>")}` : label;
-    });
-    html = html.replace(/(^|[\s(])((?:https?:\/\/|file:\/\/)[^\s<)\u0000]+)/g, (_, prefix, rawUrl) => {
-      const [url, trailing] = splitTrailingPunctuation(rawUrl);
-      const safeHref = safeUrl(url, state.baseUrl);
-      return safeHref ? `${prefix}${setAside(`<a href="${safeHref}">${url}</a>`)}${trailing}` : `${prefix}${rawUrl}`;
-    });
-    html = html.replace(/\[\^([^\]]+)\]/g, (match, label) => {
-      const reference = renderFootnoteReference(label, state);
-      return reference ? setAside(reference) : match;
-    });
-    html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    // Underscores inside a word, as in snake_case_name, are not emphasis.
-    html = html.replace(/(^|[^\p{L}\p{N}_])__([^_]+)__(?![\p{L}\p{N}_])/gu, "$1<strong>$2</strong>");
-    html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-    html = html.replace(/(^|[^*])\*([^*\s][^*]*?)\*/g, "$1<em>$2</em>");
-    html = html.replace(/(^|[^\p{L}\p{N}_])_([^_\s][^_]*?)_(?![\p{L}\p{N}_])/gu, "$1<em>$2</em>");
-
-    return putBack(html, (piece) => piece.markup);
-  }
-
-  // Sentence punctuation after a bare URL stays outside the link, so
-  // "https://example.com." links to example.com. Closing emphasis marks such as
-  // ** stay outside too. Escaped entities such as
-  // &amp; keep their semicolon, and closing brackets are stripped only when
-  // the URL has no matching opener.
-  function splitTrailingPunctuation(url) {
-    let end = url.length;
-    while (end > 0) {
-      const head = url.slice(0, end);
-      const ch = head[end - 1];
-      if (ch === ";" && /&(?:[a-z]+|#\d+);$/i.test(head)) {
-        break;
-      }
-      if (".,;:!?*_~".includes(ch)) {
-        end -= 1;
-        continue;
-      }
-      if (ch === ")" || ch === "]") {
-        const opener = ch === ")" ? "(" : "[";
-        if (head.split(ch).length > head.split(opener).length) {
-          end -= 1;
-          continue;
-        }
-      }
-      break;
-    }
-    return [url.slice(0, end), url.slice(end)];
   }
 
   function renderMath(expression, display) {
@@ -899,21 +1115,8 @@
     }
   }
 
-  function renderFootnoteReference(label, state) {
-    const footnote = state.footnotes.find((candidate) => candidate.label === label.trim());
-    if (!footnote) {
-      return "";
-    }
-
-    const count = (state.footnoteRefCounts.get(footnote.id) || 0) + 1;
-    state.footnoteRefCounts.set(footnote.id, count);
-    const referenceId = count === 1 ? `fnref-${footnote.id}` : `fnref-${footnote.id}-${count}`;
-    footnote.references.push(referenceId);
-    return `<sup class="mv-footnote-ref" id="${referenceId}"><a href="#fn-${footnote.id}" role="doc-noteref" aria-label="Footnote ${footnote.index}">${footnote.index}</a></sup>`;
-  }
-
   function safeUrl(value, baseUrl, normalizeLine = false) {
-    const raw = value.replace(/&amp;/g, "&").trim();
+    const raw = value.trim();
     try {
       const relativeLine = normalizeLine && /^file:/i.test(baseUrl) && /^[^/:]+\.(?:md|markdown|mdown|mkd):[1-9]\d*$/i.test(raw);
       const url = new URL(relativeLine ? `./${raw}` : raw, baseUrl);
@@ -953,7 +1156,6 @@
 
   return {
     extractFrontmatter,
-    extractFootnotes,
     renderMarkdown
   };
 });

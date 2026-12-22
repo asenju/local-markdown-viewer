@@ -7,8 +7,9 @@ const root = join(__dirname, "..");
 const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
 const content = readFileSync(join(root, "content.js"), "utf8");
 
-test("loads shared viewer utilities before the content script", () => {
+test("loads the parser and shared viewer utilities before the content script", () => {
   assert.deepEqual(manifest.content_scripts[0].js, [
+    "vendor/markdown-it.min.js",
     "markdown-core.js",
     "viewer-utils.js",
     "content.js"
@@ -45,4 +46,14 @@ test("Reader controls polling with a labeled switch, visibility changes and a qu
   assert.match(content, /File not found, waiting/);
   assert.match(content, /Updated \$/);
   assert.doesNotMatch(content, /!markdownSource\.trim\(\)/);
+});
+
+test("Find, heading jumps and refreshes handle details sections", () => {
+  const openCallouts = content.match(/function openCollapsedCallouts[\s\S]*?\n  \}\n/)?.[0] || "";
+  const move = content.match(/function moveToHeading[\s\S]*?\n  \}\n/)?.[0] || "";
+  const foldable = content.match(/function foldableSections[\s\S]*?\n  \}\n/)?.[0] || "";
+
+  assert.match(openCallouts, /openClosedDetails\(element\)/);
+  assert.match(move, /openClosedDetails\(heading\.element\);\s*heading\.element\.scrollIntoView/);
+  assert.match(foldable, /querySelectorAll\("details"\)/);
 });

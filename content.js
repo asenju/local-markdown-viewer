@@ -267,33 +267,42 @@
     return positions;
   }
 
-  function foldableCallouts() {
-    return Array.from(rendered.querySelectorAll("[data-callout-toggle]"), (toggle) => {
+  function foldableSections() {
+    const callouts = Array.from(rendered.querySelectorAll("[data-callout-toggle]"), (toggle) => {
       const callout = toggle.closest(".mv-callout");
       const body = callout.querySelector(".mv-callout-body");
       return {
-        toggle,
-        body,
         type: callout.dataset.callout,
         title: toggle.querySelector(".mv-callout-title-text").textContent,
         text: body.textContent,
-        expanded: !body.hidden
+        expanded: !body.hidden,
+        setExpanded(expanded) {
+          toggle.setAttribute("aria-expanded", String(expanded));
+          body.hidden = !expanded;
+        }
       };
     });
+    const details = Array.from(rendered.querySelectorAll("details"), (element) => ({
+      type: "details",
+      title: element.querySelector("summary")?.textContent,
+      text: element.textContent,
+      expanded: element.open,
+      setExpanded(expanded) {
+        element.open = expanded;
+      }
+    }));
+    return [...callouts, ...details];
   }
 
   function refreshDocument(text) {
     const maxScroll = () => document.documentElement.scrollHeight - window.innerHeight;
     const anchor = viewerUtils.captureScrollAnchor(headingPositions(), window.scrollY, maxScroll());
-    const previous = foldableCallouts();
+    const previous = foldableSections();
     renderDocument(text);
 
-    const current = foldableCallouts();
+    const current = foldableSections();
     viewerUtils.matchCalloutStates(previous, current).forEach((expanded, index) => {
-      if (expanded === undefined) return;
-      const { toggle, body } = current[index];
-      toggle.setAttribute("aria-expanded", String(expanded));
-      body.hidden = !expanded;
+      if (expanded !== undefined) current[index].setExpanded(expanded);
     });
     if (!searchPanel.hidden) {
       refreshSearchMatches(true);
@@ -721,7 +730,7 @@
         finishBlock();
         return;
       }
-      const block = node.matches("p, div, section, article, h1, h2, h3, h4, h5, h6, li, th, td, pre, blockquote, figcaption, hr");
+      const block = node.matches("p, div, section, article, h1, h2, h3, h4, h5, h6, li, th, td, pre, blockquote, figcaption, hr, details, summary");
       if (block) finishBlock();
       for (const child of node.childNodes) visit(child);
       if (block) finishBlock();
@@ -807,6 +816,16 @@
       body.closest(".mv-callout")?.querySelector("[data-callout-toggle]")?.setAttribute("aria-expanded", "true");
       body = body.parentElement?.closest(".mv-callout-body[hidden]");
     }
+    openClosedDetails(element);
+  }
+
+  // Chrome cannot scroll to anything inside a closed <details>.
+  function openClosedDetails(element) {
+    let details = element.closest("details");
+    while (details) {
+      details.open = true;
+      details = details.parentElement.closest("details");
+    }
   }
 
   function stepActiveSearchMatch(direction) {
@@ -834,6 +853,7 @@
     }, 0);
     const nextIndex = Math.min(headings.length - 1, Math.max(0, currentIndex + direction));
     const heading = headings[nextIndex];
+    openClosedDetails(heading.element);
     heading.element.scrollIntoView({
       block: "start",
       behavior: prefersReducedMotion() ? "auto" : "smooth"
