@@ -175,9 +175,14 @@
   }
 
   function uniqueId(counts, baseId) {
-    const duplicateCount = counts.get(baseId) || 0;
-    counts.set(baseId, duplicateCount + 1);
-    return duplicateCount ? `${baseId}-${duplicateCount + 1}` : baseId;
+    let id = baseId;
+    while (counts.has(id)) {
+      const suffix = counts.get(baseId) + 1;
+      counts.set(baseId, suffix);
+      id = `${baseId}-${suffix}`;
+    }
+    counts.set(id, 1);
+    return id;
   }
 
   function lineText(state, line) {
