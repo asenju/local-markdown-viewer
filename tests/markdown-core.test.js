@@ -98,6 +98,12 @@ test("creates readable unique IDs for Unicode headings", () => {
   assert.doesNotMatch(html, /id="section"/);
 });
 
+test("keeps heading links distinct when a title includes a generated suffix", () => {
+  const html = renderMarkdown("# Notes\n# Notes 2\n# Notes\n# Notes 3\n# Notes");
+  const ids = [...html.matchAll(/<h1 id="([^"]+)">/g)].map((match) => match[1]);
+  assert.deepEqual(ids, ["notes", "notes-2", "notes-3", "notes-3-2", "notes-4"]);
+});
+
 test("renders leading YAML frontmatter as structured properties", () => {
   const html = renderMarkdown(`---
 title: Research note
