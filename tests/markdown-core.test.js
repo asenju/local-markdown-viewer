@@ -1,14 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-let core = {};
-try {
-  core = require("../markdown-core.js");
-} catch {
-  // Let the renderer assertions report a missing module.
-}
-
-const renderMarkdown = core.renderMarkdown || (() => "");
+const { renderMarkdown } = require("../markdown-core.js");
 
 test("renders angle-bracket file links with spaces and parentheses in tables", () => {
   const html = renderMarkdown(`| File | Status |\n| --- | --- |\n| [Draft](</examples/Project Notes/draft (review).md>) | Ready |`);
@@ -35,10 +28,6 @@ test("keeps unsafe angle-bracket links inert and preserves link titles", () => {
   const html = renderMarkdown('[Unsafe](<javascript:alert(1)>) [Draft](<draft file.md> "Title")');
   assert.doesNotMatch(html, /href="javascript:/);
   assert.match(html, /<a href="file:\/\/\/draft%20file.md">Draft<\/a>/);
-});
-
-test("exports a Markdown renderer", () => {
-  assert.equal(typeof core.renderMarkdown, "function");
 });
 
 test("preserves the existing heading, task-list, and table rendering contract", () => {
@@ -299,13 +288,31 @@ test("ignores placeholder characters typed into the document", () => {
   assert.equal(html, "<p><code>real</code> \uFFFD0\uFFFD \uFFFDCODE0\uFFFD</p>");
 });
 
+// Every choice of three positions determines the fourth by modular addition.
+// Run all four-way combinations with MARKDOWN_EXHAUSTIVE=1.
+function* markupCases(parts) {
+  const exhaustive = process.env.MARKDOWN_EXHAUSTIVE === "1" ||
+    ["push", "schedule", "workflow_dispatch"].includes(process.env.GITHUB_EVENT_NAME);
+  for (const [i, a] of parts.entries()) {
+    for (const [j, b] of parts.entries()) {
+      for (const [k, c] of parts.entries()) {
+        if (exhaustive) {
+          for (const d of parts) yield [a, b, c, d];
+        } else {
+          yield [a, b, c, parts[(i + j + k) % parts.length]];
+        }
+      }
+    }
+  }
+}
+
 test("never nests generated HTML inside an attribute", () => {
   const parts = [
     "![", "[", "](a_b_c.png)", "](<a b.md>)", "](https://example.com/_a_*b*#[^n])", "[^n]",
     " https://example.com/ data-probe=1 ", "`$'`", "`\"$`\"`", String.raw`\(x "$'\)`, String.raw`\(`, String.raw`\)`,
     "**", "_", "~~", "`", '"', "<b data-probe=1>"
   ];
-  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+  for (const [a, b, c, d] of markupCases(parts)) {
     const html = renderMarkdown(`x ${a}${b}${c}${d}\n\n[^n]: note`);
     assert.equal(attributeNames(html).has("data-probe"), false, html);
     assert.equal(html.includes("\u0000"), false, html);
@@ -442,7 +449,7 @@ test("drops event handlers, unsafe addresses and attribute breakouts", () => {
   }
 });
 
-test("never nests HTML tags wrongly, whatever order they come in", () => {
+test("balances nested tags and strips event handlers across mixed markup", () => {
   const parts = [
     "<details>", "</details>", "<summary>", "</summary>", "<kbd>", "</kbd>", "<picture>", "</picture>", '<img src="a" onerror="x">',
     "<p>", "</p>", "<!--", "-->", "**", "[", "](b)", "\n\n", "\n- ", "\n> ", "`"
@@ -456,7 +463,7 @@ test("never nests HTML tags wrongly, whatever order they come in", () => {
     }
     return !open.length;
   };
-  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+  for (const [a, b, c, d] of markupCases(parts)) {
     const markdown = `${a}w${b}x${c}y${d}z`;
     const html = renderMarkdown(markdown);
     assert.equal(attributeNames(html).has("onerror"), false, html);
